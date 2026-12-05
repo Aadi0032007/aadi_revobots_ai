@@ -75,10 +75,10 @@ from tqdm import tqdm
 
 from lerobot.configs.video import DepthEncoderConfig
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.datasets.utils import build_dataset_frame, hw_to_dataset_features
 from lerobot.datasets.video_utils import VideoEncodingManager
 from lerobot.processor import make_default_processors          # [SYMMETRY] new import
-from lerobot.utils.constants import ACTION, OBS_STR
+from lerobot.utils.constants import ACTION, HF_LEROBOT_HOME, OBS_STR
+from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
 
 
 # ---------------------------------------------------------------------------
@@ -546,40 +546,31 @@ def run_convert(
     print()
 
     # --- Open or create the dataset (same calls as lerobot_record.record) --
-    if resume:
-        try:
-            dataset = LeRobotDataset(
-                repo_id=repo_id,
-                batch_encoding_size=video_encoding_batch_size,
-                depth_encoder=depth_encoder,
+    # create() defaults to $HF_LEROBOT_HOME/<repo_id> and refuses an existing
+    # dir; resume() needs that root passed explicitly (and mkdirs it before
+    # reading meta/), so only resume when the dataset is really there.
+    dataset_root = HF_LEROBOT_HOME / repo_id
+    if resume and (dataset_root / "meta" / "info.json").is_file():
+        dataset = LeRobotDataset.resume(
+            repo_id=repo_id,
+            root=dataset_root,
+            batch_encoding_size=video_encoding_batch_size,
+            depth_encoder=depth_encoder,
+            image_writer_threads=image_writer_threads,
+        )
+        start_idx = dataset.num_episodes
+        depth_feature = f"{OBS_STR}.images.{DEPTH_KEY}"
+        if (depth_feature in dataset.features) != use_depth:
+            raise SystemExit(
+                f"[!] --resume: existing dataset "
+                f"{'has' if depth_feature in dataset.features else 'lacks'} {depth_feature} "
+                f"but this run {'adds' if use_depth else 'omits'} depth. "
+                f"Match --with-depth to the dataset or use a new --repo-id."
             )
-            start_idx = dataset.num_episodes
-            depth_feature = f"{OBS_STR}.images.{DEPTH_KEY}"
-            if (depth_feature in dataset.features) != use_depth:
-                raise SystemExit(
-                    f"[!] --resume: existing dataset "
-                    f"{'has' if depth_feature in dataset.features else 'lacks'} {depth_feature} "
-                    f"but this run {'adds' if use_depth else 'omits'} depth. "
-                    f"Match --with-depth to the dataset or use a new --repo-id."
-                )
-            print(f"[*] Resuming dataset at episode index {start_idx}")
-        except SystemExit:
-            raise
-        except Exception as e:
-            print(f"[!] --resume failed to load existing dataset ({e}); "
-                  f"creating new one.")
-            dataset = LeRobotDataset.create(
-                repo_id=repo_id,
-                fps=fps,
-                features=features,
-                robot_type=robot_type,
-                use_videos=not no_videos,
-                image_writer_threads=image_writer_threads,
-                batch_encoding_size=video_encoding_batch_size,
-                depth_encoder=depth_encoder,
-            )
-            start_idx = 0
+        print(f"[*] Resuming dataset at episode index {start_idx}")
     else:
+        if resume:
+            print(f"[!] --resume: no existing dataset at {dataset_root}; creating a new one.")
         dataset = LeRobotDataset.create(
             repo_id=repo_id,
             fps=fps,
@@ -623,10 +614,8 @@ def run_convert(
                     outer.update(1)
             finally:
                 outer.close()
-
-            print("\n[*] Force-closing data parquet writer...")
-            dataset._close_writer()
-            dataset.meta._close_writer()
+        # VideoEncodingManager.__exit__ → dataset.finalize() flushes pending
+        # videos and closes the data + meta parquet writers.
     finally:
         print("[*] Finalizing dataset...")
         try:
